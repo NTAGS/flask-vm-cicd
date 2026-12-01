@@ -1,0 +1,116 @@
+pipeline {
+    agent any
+    options {
+        timestamps()
+        disableConcurrentBuilds()
+        skipDefaultCheckout(true)
+        timeout(time: 40, unit: 'MINUTES')
+    }
+    triggers { pollSCM('H/2 * * * *') }
+
+    environment {
+        AWX_URL = 'http://192.168.56.6:30474'
+        AWX_VM_JOB_TEMPLATE_ID = 'REPLACE_WITH_VM_JOB_TEMPLATE_ID'
+        AWX_TIMEOUT_MINUTES = '30'
+        AWX_POLL_SECONDS = '10'
+        APP_PORT = '8000'
+    }
+
+    stages {
+        stage('Validate configuration') {
+            steps {
+                script {
+                    if (!env.AWX_URL?.trim()) error('AWX_URL is not configured.')
+                    if (!env.AWX_VM_JOB_TEMPLATE_ID?.trim() ||
+                        env.AWX_VM_JOB_TEMPLATE_ID == 'REPLACE_WITH_VM_JOB_TEMPLATE_ID') {
+                        error('Set AWX_VM_JOB_TEMPLATE_ID to the new VM deployment template ID.')
+                    }
+                }
+                sh 'command -v git >/dev/null && command -v curl >/dev/null'
+            }
+        }
+        stage('Checkout approved release commit') {
+            steps {
+                checkout scm
+                script {
+                    env.SOURCE_COMMIT = sh(script: 'git rev-parse HEAD', returnStdout: true).trim()
+                    env.APP_VERSION_TAG = env.SOURCE_COMMIT.take(12)
+                    env.RELEASE_ID = "JENKINS-${env.BUILD_NUMBER}"
+                }
+                echo "Deploying exact release commit ${env.SOURCE_COMMIT}"
+            }
+        }
+        stage('Launch AWX VM deployment') {
+            steps {
+                withCredentials([string(credentialsId: 'awx-api-token', variable: 'AWX_TOKEN')]) {
+                    script {
+                        def payload = groovy.json.JsonOutput.toJson([
+                            extra_vars: [
+                                requested_source_commit: env.SOURCE_COMMIT,
+                                requested_app_version: env.APP_VERSION_TAG,
+                                requested_app_environment: 'production',
+                                requested_app_port: env.APP_PORT,
+                                release_id: env.RELEASE_ID
+                            ]
+                        ])
+                        writeFile file: 'awx-launch.json', text: payload
+                        def response = sh(
+                            script: """#!/bin/sh
+set -eu
+curl --fail --silent --show-error -X POST \\
+  -H "Authorization: Bearer \\$AWX_TOKEN" \\
+  -H "Content-Type: application/json" \\
+  --data @awx-launch.json \\
+  "${AWX_URL}/api/v2/job_templates/${AWX_VM_JOB_TEMPLATE_ID}/launch/"
+""",
+                            returnStdout: true
+                        ).trim()
+                        def parsed = new groovy.json.JsonSlurperClassic().parseText(response)
+                        if (!parsed.id) error("AWX did not return a job ID: ${response}")
+                        env.AWX_JOB_ID = parsed.id.toString()
+                        echo "Launched AWX job ${env.AWX_JOB_ID}"
+                    }
+                }
+            }
+        }
+        stage('Wait for AWX deployment') {
+            steps {
+                withCredentials([string(credentialsId: 'awx-api-token', variable: 'AWX_TOKEN')]) {
+                    script {
+                        int maxSeconds = (env.AWX_TIMEOUT_MINUTES as Integer) * 60
+                        int interval = env.AWX_POLL_SECONDS as Integer
+                        int elapsed = 0
+                        String status = 'pending'
+                        while (elapsed < maxSeconds) {
+                            def response = sh(
+                                script: """#!/bin/sh
+set -eu
+curl --fail --silent --show-error \\
+  -H "Authorization: Bearer \\$AWX_TOKEN" \\
+  "${AWX_URL}/api/v2/jobs/${AWX_JOB_ID}/"
+""",
+                                returnStdout: true
+                            ).trim()
+                            def job = new groovy.json.JsonSlurperClassic().parseText(response)
+                            status = job.status?.toString() ?: 'unknown'
+                            echo "AWX job ${env.AWX_JOB_ID}: ${status}"
+                            if (status == 'successful') break
+                            if (['failed', 'error', 'canceled'].contains(status)) {
+                                error("AWX deployment failed: ${status}")
+                            }
+                            sleep time: interval, unit: 'SECONDS'
+                            elapsed += interval
+                        }
+                        if (status != 'successful') error("Timed out waiting for AWX job ${env.AWX_JOB_ID}")
+                    }
+                }
+            }
+        }
+    }
+    post {
+        always {
+            sh 'rm -f awx-launch.json'
+            echo "Release=${env.RELEASE_ID ?: 'n/a'} Commit=${env.SOURCE_COMMIT ?: 'n/a'} AWX_JOB=${env.AWX_JOB_ID ?: 'n/a'}"
+        }
+    }
+}

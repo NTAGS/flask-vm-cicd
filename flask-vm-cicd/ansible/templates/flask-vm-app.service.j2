@@ -1,0 +1,23 @@
+[Unit]
+Description=Flask VM CI/CD Demo Application
+After=network.target
+
+[Service]
+Type=simple
+User={{ app_user }}
+Group={{ app_group }}
+WorkingDirectory={{ app_release_dir }}
+Environment=APP_NAME=Flask VM CI/CD Demo
+Environment=APP_VERSION={{ app_version }}
+Environment=APP_ENVIRONMENT={{ app_environment }}
+Environment=APP_PORT={{ app_port }}
+Environment=DEPLOYED_COMMIT={{ source_commit }}
+Environment=GREETING_MESSAGE=Hello from your VM-based CI/CD deployment!
+ExecStart={{ app_venv }}/bin/gunicorn --workers 2 --bind 0.0.0.0:{{ app_port }} --access-logfile - --error-logfile - app:app
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
